@@ -1,7 +1,7 @@
--- Tests for the entry gate: migrations/20261211120000_otp_gate.sql and
--- migrations/20261212120000_email_allowlist.sql.
+-- Tests for the entry gate: migrations/20261211120000_otp_gate.sql,
+-- 20261212120000_email_allowlist.sql and 20261212130000_access_list_admin.sql.
 --
--- Run in Dashboard > SQL Editor AFTER both migrations. Everything happens in
+-- Run in Dashboard > SQL Editor AFTER all three migrations. Everything happens in
 -- one transaction that is rolled back at the end, so no test data is left
 -- behind. Success: the last result reads "OTP gate: all tests passed".
 -- Failure: the run stops with "FAIL: ..." naming the check that broke.
@@ -234,6 +234,85 @@ begin
 end $$;
 
 reset role;
+
+-- 6. Access list in /admin: signed-in admin only. ---------------------------
+do $$
+declare
+  n integer;
+begin
+  -- Visitors (anon) cannot call the admin functions at all.
+  set local role anon;
+  begin
+    perform * from public.otp_gate_admin_list();
+    raise exception 'FAIL: anon can list the access list';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.otp_gate_admin_add('x@y.co', null);
+    raise exception 'FAIL: anon can add to the access list';
+  exception when insufficient_privilege then null;
+  end;
+  reset role;
+
+  -- The authenticated role with no actual login (no user id) is refused.
+  set local role authenticated;
+  perform set_config('request.jwt.claims', '{"role":"authenticated"}', true);
+  begin
+    perform * from public.otp_gate_admin_list();
+    raise exception 'FAIL: access list readable without a login';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- An anonymous Auth user is refused.
+  perform set_config('request.jwt.claims',
+    '{"sub":"00000000-0000-0000-0000-000000000001","role":"authenticated","is_anonymous":true}', true);
+  begin
+    perform public.otp_gate_admin_add('x@y.co', null);
+    raise exception 'FAIL: anonymous Auth user can add to the access list';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- The signed-in admin can add (normalised), relabel, list and remove.
+  perform set_config('request.jwt.claims',
+    '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated","email":"admin@test.co"}', true);
+
+  perform public.otp_gate_admin_add('  New@Client.COM ', 'New client');
+  select count(*) into n from public.otp_gate_admin_list() l where l.email = 'new@client.com' and l.label = 'New client';
+  if n <> 1 then raise exception 'FAIL: admin add did not store the normalised email'; end if;
+
+  perform public.otp_gate_admin_add('new@client.com', null);
+  select count(*) into n from public.otp_gate_admin_list() l where l.email = 'new@client.com' and l.label = 'New client';
+  if n <> 1 then raise exception 'FAIL: re-adding without a label wiped the label'; end if;
+
+  begin
+    perform public.otp_gate_admin_add('not-an-email', null);
+    raise exception 'FAIL: admin add accepted an invalid email';
+  exception when invalid_parameter_value then null;
+  end;
+
+  reset role;
+
+  -- Entry shows up in the list; removing ends it immediately.
+  set local role service_role;
+  if public.otp_gate_enter('new@client.com', repeat('8', 64), 604800) is null then
+    raise exception 'FAIL: newly added email was refused at the gate';
+  end if;
+  reset role;
+
+  set local role authenticated;
+  select count(*) into n from public.otp_gate_admin_list() l
+   where l.email = 'new@client.com' and l.last_entered_at is not null and l.active_devices = 1;
+  if n <> 1 then raise exception 'FAIL: list does not show the entry'; end if;
+
+  perform public.otp_gate_admin_remove('NEW@client.com');
+  select count(*) into n from public.otp_gate_admin_list() l where l.email = 'new@client.com';
+  if n <> 0 then raise exception 'FAIL: admin remove left the email on the list'; end if;
+  reset role;
+
+  if exists (select 1 from otp_gate.passes where token_hash = repeat('8', 64)) then
+    raise exception 'FAIL: admin remove left the pass behind';
+  end if;
+end $$;
 
 select 'OTP gate: all tests passed' as result;
 
