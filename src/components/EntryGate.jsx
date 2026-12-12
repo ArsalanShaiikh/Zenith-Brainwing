@@ -3,7 +3,10 @@ import { createPortal } from 'react-dom'
 import { gsap, useGSAP, prefersReducedMotion } from '../Gsapconfig'
 import { useVisitor } from '../hooks/useVisitor'
 import { fullscreenSupported, requestFullscreen } from '../lib/fullscreen'
+import { checkAccess, enterEmail } from '../lib/gatePass'
 import Logo from './Logo'
+
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
 /** How long the personalised welcome holds before it hands over on its own. */
 const WELCOME_DWELL = 3000
@@ -32,6 +35,12 @@ const displayName = (raw) =>
  * paper carrying the same lockup, so one surface leaves and the tower is behind
  * it. `Landing` reads `gateOpen` and holds its canvas dark until that moment
  * (see the reveal effect there).
+ *
+ * Email allowlist (lib/gatePass.js). Until this device holds a live pass,
+ * every screen after full screen is replaced by one asking for an email;
+ * an email on the owner's list (otp_gate.allowed_emails) lets it in for 7
+ * days. A device with a pass never sees it. The check runs while the
+ * full-screen page is up, so a device that's already in doesn't wait.
  */
 const EntryGate = () => {
   const { stage, name, setName, setStage, resumed, savedCount, resetVisitor } = useVisitor()
@@ -46,7 +55,19 @@ const EntryGate = () => {
   const [draft, setDraft] = useState(name)
   const [nudge, setNudge] = useState(false)
 
-  const showing = stage !== 'done' || leaving
+  // --- Email allowlist state. --------------------------------------------
+  const emailRef = useRef(null)
+  const resumingRef = useRef(false)
+  const [access, setAccess] = useState('checking') // 'checking' | 'granted' | 'locked'
+  const [email, setEmail] = useState('')
+  const [emailBusy, setEmailBusy] = useState(false)
+  const [emailError, setEmailError] = useState('')
+  // "Continue as …" pressed on a locked device: once unlocked, carry on
+  // straight into the app instead of returning to the question.
+  const [resuming, setResuming] = useState(false)
+
+  const locked = access !== 'granted'
+  const showing = stage !== 'done' || leaving || locked
 
   // --- Hand over to the app. ---------------------------------------------
   const finish = useCallback(() => {
@@ -73,6 +94,25 @@ const EntryGate = () => {
       .add(() => setLeaving(false))
   }, [setStage])
 
+  // --- Access granted (stored pass confirmed, or a listed email). --------
+  const grant = useCallback(() => {
+    setAccess('granted')
+    if (resumingRef.current) finish()
+  }, [finish])
+
+  // Ask once per mount (the gate remounts for every new visitor).
+  useEffect(() => {
+    let alive = true
+    checkAccess().then((result) => {
+      if (!alive) return
+      if (result === 'granted') grant()
+      else setAccess('locked')
+    })
+    return () => {
+      alive = false
+    }
+  }, [grant])
+
   // --- Stage 1 → 2. -------------------------------------------------------
   // The whole sheet is the target, not just the pill: this stands in a sales
   // lounge, and the first thing anyone does is touch the screen. The button
@@ -94,8 +134,10 @@ const EntryGate = () => {
     e.stopPropagation()
     if (enteringRef.current) return
     enteringRef.current = true
+    resumingRef.current = true
     await requestFullscreen()
-    finish()
+    if (access === 'granted') finish()
+    else setResuming(true)
   }
 
   const onNewVisitor = async (e) => {
@@ -107,6 +149,42 @@ const EntryGate = () => {
   }
 
   const asking = stage === 'fullscreen' && resumed
+
+  // Which panel is up. While locked, the email screen stands in for
+  // everything after full screen; 'resuming' is the empty beat while a
+  // resumed visit hands over after unlocking.
+  const showEmailGate = locked && (stage !== 'fullscreen' || resuming)
+  const view = showEmailGate
+    ? access === 'checking'
+      ? 'checking'
+      : 'email'
+    : resuming
+      ? 'resuming'
+      : asking
+        ? 'asking'
+        : stage
+
+  // --- Email allowlist: on the list → in. ---------------------------------
+  const onSubmitEmail = async (e) => {
+    e.preventDefault()
+    if (emailBusy) return
+    const value = email.trim()
+    if (!EMAIL_SHAPE.test(value)) {
+      setEmailError('Please enter a valid email address.')
+      emailRef.current?.focus()
+      return
+    }
+    setEmailBusy(true)
+    setEmailError('')
+    const res = await enterEmail(value)
+    setEmailBusy(false)
+    if (!res.ok) {
+      setEmailError(res.message)
+      emailRef.current?.focus()
+      return
+    }
+    grant()
+  }
 
   // --- Stage 2 → 3. -------------------------------------------------------
   const onSubmitName = (e) => {
@@ -124,18 +202,19 @@ const EntryGate = () => {
   // The welcome hands over on its own; the button below it is the shortcut,
   // not the only way through.
   useEffect(() => {
-    if (stage !== 'welcome' || leaving) return undefined
+    if (stage !== 'welcome' || leaving || locked) return undefined
     const t = setTimeout(finish, WELCOME_DWELL)
     return () => clearTimeout(t)
-  }, [stage, leaving, finish])
+  }, [stage, leaving, locked, finish])
 
   // Focus the field once its entrance has cleared, so the caret doesn't ride
   // in on a moving element (and, on a tablet, the keyboard comes up with it).
   useEffect(() => {
-    if (stage !== 'name') return undefined
-    const t = setTimeout(() => inputRef.current?.focus(), 420)
+    const field = view === 'name' ? inputRef : view === 'email' ? emailRef : null
+    if (!field) return undefined
+    const t = setTimeout(() => field.current?.focus(), 420)
     return () => clearTimeout(t)
-  }, [stage])
+  }, [view])
 
   // --- Entrances. ---------------------------------------------------------
   useGSAP(
@@ -149,10 +228,16 @@ const EntryGate = () => {
       gsap.fromTo(
         panel,
         { autoAlpha: 0, y: 16 },
-        { autoAlpha: 1, y: 0, duration: 0.7, ease: 'zenith', delay: stage === 'fullscreen' ? 0.5 : 0.1 },
+        {
+          autoAlpha: 1,
+          y: 0,
+          duration: 0.7,
+          ease: 'zenith',
+          delay: view === 'fullscreen' || view === 'asking' ? 0.5 : 0.1,
+        },
       )
     },
-    { dependencies: [stage], scope: rootRef },
+    { dependencies: [view], scope: rootRef },
   )
 
   if (!showing) return null
@@ -198,7 +283,7 @@ const EntryGate = () => {
       </div>
 
       <div ref={panelRef} className="flex w-full max-w-[420px] flex-col items-center opacity-0">
-        {asking && (
+        {view === 'asking' && (
           <div className="flex flex-col items-center gap-4 text-center md:gap-5">
             <div className="flex flex-col items-center gap-1">
               <span className="t-label text-ink-3">Welcome back</span>
@@ -246,7 +331,7 @@ const EntryGate = () => {
           </div>
         )}
 
-        {stage === 'fullscreen' && !asking && (
+        {view === 'fullscreen' && (
           <div className="flex flex-col items-center gap-4 text-center md:gap-5">
             <p className="max-w-[32ch] text-[12px] font-light leading-relaxed text-ink-3 md:text-[13px]">
               {fullscreenSupported()
@@ -271,7 +356,69 @@ const EntryGate = () => {
           </div>
         )}
 
-        {stage === 'name' && (
+        {view === 'checking' && (
+          <span className="t-label text-center text-ink-3" role="status">
+            One moment
+          </span>
+        )}
+
+        {view === 'email' && (
+          <form onSubmit={onSubmitEmail} noValidate className="flex w-full flex-col items-center gap-5 md:gap-6">
+            <div className="flex w-full flex-col items-center gap-3">
+              <label htmlFor="visitor-email" className="t-label text-center text-ink-3">
+                Your email, to enter
+              </label>
+              <input
+                ref={emailRef}
+                id="visitor-email"
+                name="email"
+                type="email"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value)
+                  if (emailError) setEmailError('')
+                }}
+                placeholder="you@example.com"
+                maxLength={254}
+                autoComplete="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                inputMode="email"
+                enterKeyHint="go"
+                disabled={emailBusy}
+                aria-describedby="visitor-email-hint"
+                aria-invalid={emailError ? true : undefined}
+                className={[
+                  'w-full border-b bg-transparent pb-2 text-center outline-none',
+                  'font-fine text-[clamp(20px,3.4vw,30px)] leading-[1.15] tracking-[-0.01em] text-ink',
+                  'placeholder:font-ui placeholder:text-[15px] placeholder:tracking-[0.02em] placeholder:text-ink-3/55',
+                  'transition-colors duration-300 disabled:opacity-60',
+                  emailError ? 'border-brass-ink' : 'border-ink/22 focus:border-brass',
+                ].join(' ')}
+              />
+              <p
+                id="visitor-email-hint"
+                role={emailError ? 'alert' : undefined}
+                className={[
+                  'max-w-[36ch] text-center text-[11px] font-light leading-relaxed md:text-[12px]',
+                  emailError ? 'text-brass-ink' : 'text-ink-3',
+                ].join(' ')}
+              >
+                {emailError || 'Use the email you were given access with.'}
+              </p>
+            </div>
+
+            <button type="submit" disabled={emailBusy} className={`${pill} disabled:opacity-60`}>
+              {emailBusy ? 'Checking…' : 'Enter'}
+              <svg viewBox="0 0 24 24" aria-hidden="true" className="h-3.5 w-3.5 fill-none stroke-current stroke-[1.6]">
+                <path d="M4 12h15M13 6l6 6-6 6" />
+              </svg>
+            </button>
+          </form>
+        )}
+
+        {view === 'name' && (
           <form onSubmit={onSubmitName} className="flex w-full flex-col items-center gap-5 md:gap-6">
             <div className="flex w-full flex-col items-center gap-3">
               <label
@@ -329,7 +476,7 @@ const EntryGate = () => {
           </form>
         )}
 
-        {stage === 'welcome' && (
+        {view === 'welcome' && (
           <div className="flex flex-col items-center gap-4 text-center md:gap-5">
             <div className="flex flex-col items-center gap-1">
               <span className="t-label text-ink-3">Welcome</span>

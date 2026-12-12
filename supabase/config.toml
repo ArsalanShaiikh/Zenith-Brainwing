@@ -1,0 +1,22 @@
+# Supabase CLI settings for this repo. Kept minimal on purpose: it exists so
+# the OTP gate's functions always deploy with "Verify JWT" OFF. They are
+# called before a visitor has any login, and they do their own checks
+# (allowed origin, rate limits, hashed single-use codes).
+#
+# Because this file exists, skip `supabase init`; `supabase link` is enough.
+
+project_id = "Zenith-Brainwing"
+
+[functions.enter-email]
+verify_jwt = false
+
+# Not used by the site since the email allowlist (enter-email) replaced the
+# emailed code. Kept for a later switch to codes sent to the visitor.
+[functions.request-code]
+verify_jwt = false
+
+[functions.verify-code]
+verify_jwt = false
+
+[functions.check-pass]
+verify_jwt = false
