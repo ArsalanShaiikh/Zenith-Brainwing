@@ -1,18 +1,21 @@
 import { supabase, supabaseConfigured } from './supabase'
 
 /**
- * The entry gate, browser side. The start screen (EntryGate) uses this to
- * check a visitor's email against the owner's allowlist and remember the
- * device for 7 days.
+ * The entry gate, browser side. The start screen (EntryGate) uses this.
  *
- *   enterEmail(email)  → enter-email: email on otp_gate.allowed_emails → a pass
- *   checkAccess()      → check-pass: is the stored pass still live?
- *   revokePass()       → check-pass: log this device out server-side
+ *   enterEmail(email)        → enter-email: a listed email gets a 7-day pass;
+ *                              any other email becomes a request the owner
+ *                              accepts or declines
+ *   verifyCode(email, code)  → verify-code: the code the owner shares after
+ *                              accepting → a 2-hour pass
+ *   checkAccess()            → check-pass: is the stored pass still live?
+ *   passExpiry()             → when the stored pass runs out (ms), or null
+ *   revokePass()             → check-pass: log this device out server-side
  *
- * The pass lives in localStorage, not sessionStorage like the visit itself:
- * one entry unlocks the device for 7 days, across visitors and reloads. The
- * server keeps only a hash of it, and cuts it off when the email is removed
- * from the list (or the pass row is deleted) — checkAccess asks on every load.
+ * The pass lives in localStorage, not sessionStorage like the visit itself,
+ * so it survives reloads until it expires. The server keeps only a hash of
+ * it and can cut it off (email removed from the list, or the pass row
+ * deleted) — checkAccess asks on every load.
  *
  * Visitors stay anonymous to the database; nothing here touches Supabase
  * Auth, so the /admin login and the analytics/enquiry rules are unaffected.
@@ -96,24 +99,48 @@ export const checkAccess = async () => {
   }
 }
 
+/** When the stored pass expires, in ms since the epoch, or null. */
+export const passExpiry = () => {
+  if (!gateEnabled) return null
+  const t = Date.parse(readPass()?.expiresAt ?? '')
+  return Number.isFinite(t) ? t : null
+}
+
 const TRY_AGAIN = "We couldn't check that just now. Please try again."
 
 /**
- * Enter with an email. On the list → the pass is stored and { ok: true };
- * otherwise { ok: false, message } ("This email doesn't have access.", or a
- * rate-limit / connection message).
+ * Enter with an email. Resolves:
+ *   { ok: true }          on the list: pass stored, straight in
+ *   { requested: true }   not on the list: the owner has been asked
+ *   { ok: false, message } declined, rate-limited or a connection problem
  */
 export const enterEmail = async (email) => {
   if (!supabaseConfigured) return { ok: false, message: UNAVAILABLE }
   try {
     const { data, error } = await supabase.functions.invoke('enter-email', { body: { email } })
+    if (!error && data?.ok && typeof data.pass === 'string') {
+      writePass(data.pass, data.expiresAt)
+      return { ok: true }
+    }
+    if (!error && data?.requested) return { requested: true }
+    return { ok: false, message: await messageFrom(error, TRY_AGAIN) }
+  } catch {
+    return { ok: false, message: TRY_AGAIN }
+  }
+}
+
+/** Enter the owner's code. Right → pass stored, { ok: true }; else { ok: false, message }. */
+export const verifyCode = async (email, code) => {
+  if (!supabaseConfigured) return { ok: false, message: UNAVAILABLE }
+  try {
+    const { data, error } = await supabase.functions.invoke('verify-code', { body: { email, code } })
     if (error || !data?.ok || typeof data.pass !== 'string') {
-      return { ok: false, message: await messageFrom(error, TRY_AGAIN) }
+      return { ok: false, message: await messageFrom(error, "That code didn't work. Please try again.") }
     }
     writePass(data.pass, data.expiresAt)
     return { ok: true }
   } catch {
-    return { ok: false, message: TRY_AGAIN }
+    return { ok: false, message: "That code didn't work. Please try again." }
   }
 }
 

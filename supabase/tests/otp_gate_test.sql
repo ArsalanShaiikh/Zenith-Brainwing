@@ -1,7 +1,8 @@
 -- Tests for the entry gate: migrations/20261211120000_otp_gate.sql,
--- 20261212120000_email_allowlist.sql and 20261212130000_access_list_admin.sql.
+-- 20261212120000_email_allowlist.sql, 20261212130000_access_list_admin.sql
+-- and 20261214120000_access_requests.sql.
 --
--- Run in Dashboard > SQL Editor AFTER all three migrations. Everything happens in
+-- Run in Dashboard > SQL Editor AFTER all four migrations. Everything happens in
 -- one transaction that is rolled back at the end, so no test data is left
 -- behind. Success: the last result reads "OTP gate: all tests passed".
 -- Failure: the run stops with "FAIL: ..." naming the check that broke.
@@ -312,6 +313,145 @@ begin
   if exists (select 1 from otp_gate.passes where token_hash = repeat('8', 64)) then
     raise exception 'FAIL: admin remove left the pass behind';
   end if;
+end $$;
+
+-- 7. Access requests: accept / decline, code, 2-hour pass. ------------------
+do $$
+declare
+  tok   text := repeat('a1', 32);
+  good  text := repeat('b2', 32);
+  wrong text := repeat('c3', 32);
+  r     record;
+  v     timestamptz;
+  i     integer;
+  rid   uuid;
+begin
+  -- Visitors cannot touch any of it.
+  set local role anon;
+  begin
+    perform public.otp_gate_request_create('v@test.co', tok);
+    raise exception 'FAIL: anon can create requests directly';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform * from public.otp_gate_request_decide(tok, null, 'accept', good, 1800);
+    raise exception 'FAIL: anon can decide requests';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.otp_gate_request_verify('v@test.co', good, repeat('e5', 32), 5, 7200);
+    raise exception 'FAIL: anon can verify request codes';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform * from public.otp_gate_admin_requests();
+    raise exception 'FAIL: anon can list requests';
+  exception when insufficient_privilege then null;
+  end;
+  reset role;
+
+  set local role service_role;
+
+  -- New email → created; again soon after → pending (owner not emailed twice).
+  if public.otp_gate_request_create('Visitor@Test.co', tok) <> 'created' then
+    raise exception 'FAIL: first request not created';
+  end if;
+  if public.otp_gate_request_create('visitor@test.co', repeat('a2', 32)) <> 'pending' then
+    raise exception 'FAIL: repeat request not deduplicated';
+  end if;
+
+  -- No code before the owner accepts.
+  if public.otp_gate_request_verify('visitor@test.co', good, repeat('e5', 32), 5, 7200) is not null then
+    raise exception 'FAIL: code worked before the request was accepted';
+  end if;
+
+  -- The link token finds it; viewing changes nothing.
+  select * into r from public.otp_gate_request_decide(tok, null, 'view', null, null);
+  if r.email <> 'visitor@test.co' or r.status <> 'pending' then
+    raise exception 'FAIL: view by token wrong (% / %)', r.email, r.status;
+  end if;
+  rid := r.id;
+
+  -- Accept: code valid 30 minutes.
+  select * into r from public.otp_gate_request_decide(tok, null, 'accept', good, 1800);
+  if r.status <> 'accepted' or r.code_expires_at < now() + interval '29 minutes'
+     or r.code_expires_at > now() + interval '31 minutes' then
+    raise exception 'FAIL: accept did not set a 30-minute code';
+  end if;
+
+  -- While that code is unused, a new request doesn't bother the owner.
+  if public.otp_gate_request_create('visitor@test.co', repeat('a3', 32)) <> 'pending' then
+    raise exception 'FAIL: request while code unused was not deduplicated';
+  end if;
+
+  -- 5 wrong tries lock the code...
+  for i in 1..5 loop
+    perform public.otp_gate_request_verify('visitor@test.co', wrong, repeat('e5', 32), 5, 7200);
+  end loop;
+  if public.otp_gate_request_verify('visitor@test.co', good, repeat('e5', 32), 5, 7200) is not null then
+    raise exception 'FAIL: request code worked after 5 wrong tries';
+  end if;
+
+  -- ...and accepting again (by id, as /admin does) makes a fresh one.
+  select * into r from public.otp_gate_request_decide(null, rid, 'accept', repeat('d4', 32), 1800);
+  if r.status <> 'accepted' then raise exception 'FAIL: re-accept by id failed'; end if;
+  if public.otp_gate_request_verify('visitor@test.co', good, repeat('e5', 32), 5, 7200) is not null then
+    raise exception 'FAIL: replaced request code still worked';
+  end if;
+
+  -- Right code → 2-hour pass, valid although the email is not on the list.
+  v := public.otp_gate_request_verify('VISITOR@test.co', repeat('d4', 32), repeat('e5', 32), 5, 7200);
+  if v is null then raise exception 'FAIL: right request code refused'; end if;
+  if v < now() + interval '1 hour 59 minutes' or v > now() + interval '2 hours 1 minute' then
+    raise exception 'FAIL: request pass is not 2 hours (%)', v;
+  end if;
+  if public.otp_gate_check_pass(repeat('e5', 32)) is null then
+    raise exception 'FAIL: request pass not accepted by check_pass';
+  end if;
+  if (select source from otp_gate.passes where token_hash = repeat('e5', 32)) <> 'request' then
+    raise exception 'FAIL: request pass not marked as such';
+  end if;
+
+  -- Single use.
+  if public.otp_gate_request_verify('visitor@test.co', repeat('d4', 32), repeat('e6', 32), 5, 7200) is not null then
+    raise exception 'FAIL: request code worked twice';
+  end if;
+
+  -- Expired request pass is refused.
+  update otp_gate.passes set expires_at = now() - interval '1 second' where token_hash = repeat('e5', 32);
+  if public.otp_gate_check_pass(repeat('e5', 32)) is not null then
+    raise exception 'FAIL: expired request pass accepted';
+  end if;
+
+  -- Decline: no code, and the same email can't ask again for 24 hours.
+  if public.otp_gate_request_create('other@test.co', repeat('f6', 32)) <> 'created' then
+    raise exception 'FAIL: second request not created';
+  end if;
+  select * into r from public.otp_gate_request_decide(repeat('f6', 32), null, 'decline', null, null);
+  if r.status <> 'declined' then raise exception 'FAIL: decline failed'; end if;
+  if public.otp_gate_request_create('other@test.co', repeat('f7', 32)) <> 'declined' then
+    raise exception 'FAIL: declined email could ask again at once';
+  end if;
+
+  -- Requests older than 24 hours can no longer be decided.
+  update otp_gate.access_requests set created_at = now() - interval '25 hours' where id = rid;
+  if exists (select 1 from public.otp_gate_request_decide(null, rid, 'accept', good, 1800)) then
+    raise exception 'FAIL: a 25-hour-old request could still be decided';
+  end if;
+  if exists (select 1 from public.otp_gate_request_decide(repeat('99', 32), null, 'view', null, null)) then
+    raise exception 'FAIL: unknown token found a request';
+  end if;
+
+  reset role;
+
+  -- The signed-in admin sees the requests.
+  set local role authenticated;
+  perform set_config('request.jwt.claims',
+    '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated"}', true);
+  if (select count(*) from public.otp_gate_admin_requests() q where q.email in ('visitor@test.co', 'other@test.co')) <> 2 then
+    raise exception 'FAIL: admin does not see the requests';
+  end if;
+  reset role;
 end $$;
 
 select 'OTP gate: all tests passed' as result;

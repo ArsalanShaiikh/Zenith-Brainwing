@@ -8,8 +8,14 @@ export const CODE_TTL_SECONDS = 10 * 60
 /** Wrong guesses before a code stops working, even with the right digits. */
 export const MAX_ATTEMPTS = 5
 
-/** How long a device stays unlocked after a correct code. */
+/** How long a device stays unlocked after entering a listed email. */
 export const PASS_TTL_SECONDS = 7 * 24 * 60 * 60
+
+/** Access requests: how long the code the owner shares stays usable... */
+export const REQUEST_CODE_TTL_SECONDS = 30 * 60
+
+/** ...and how long a device stays unlocked after entering it. */
+export const REQUEST_PASS_TTL_SECONDS = 2 * 60 * 60
 
 export type RateScope = 'email' | 'ip' | 'global'
 export type RateRule = { scope: RateScope; limit: number; window: number }
@@ -106,6 +112,9 @@ export const codeHash = (secret: string, email: string, code: string) =>
 
 /** What is stored for a pass token. */
 export const passHash = (secret: string, token: string) => hmacHex(secret, `pass:${token}`)
+
+/** What is stored for the token in the owner's Accept/Decline link. */
+export const decisionHash = (secret: string, token: string) => hmacHex(secret, `decide:${token}`)
 
 /** Rate-limit key: emails and IPs are never stored in the clear. */
 export const rateKey = (secret: string, scope: RateScope, value: string) =>

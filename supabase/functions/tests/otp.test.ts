@@ -12,9 +12,12 @@ import {
   MAX_ATTEMPTS,
   PASS_RE,
   PASS_TTL_SECONDS,
+  REQUEST_CODE_TTL_SECONDS,
+  REQUEST_PASS_TTL_SECONDS,
   clientIp,
   codeHash,
   corsHeaders,
+  decisionHash,
   escapeHtml,
   generateCode,
   generatePassToken,
@@ -30,6 +33,8 @@ test('policy constants match the spec', () => {
   assert.equal(CODE_TTL_SECONDS, 600)
   assert.equal(MAX_ATTEMPTS, 5)
   assert.equal(PASS_TTL_SECONDS, 7 * 24 * 3600)
+  assert.equal(REQUEST_CODE_TTL_SECONDS, 30 * 60)
+  assert.equal(REQUEST_PASS_TTL_SECONDS, 2 * 3600)
   for (const kind of ['request', 'verify', 'enter'] as const) {
     assert.deepEqual(LIMITS[kind].map((r) => r.scope).sort(), ['email', 'global', 'ip'])
   }
@@ -69,6 +74,7 @@ test('code hash is bound to secret, email and code', async () => {
 
 test('pass and rate hashes never collide with code hashes', async () => {
   assert.notEqual(await passHash('s', 'x'), await hmacHex('s', 'x'))
+  assert.notEqual(await decisionHash('s', 'x'), await passHash('s', 'x'))
   assert.notEqual(await rateKey('s', 'email', 'a@b.co'), await rateKey('s', 'ip', 'a@b.co'))
   assert.equal(await rateKey('s', 'global', 'anything'), 'all')
 })

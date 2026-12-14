@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { gsap, useGSAP, prefersReducedMotion } from '../Gsapconfig'
 import { useVisitor } from '../hooks/useVisitor'
 import { fullscreenSupported, requestFullscreen } from '../lib/fullscreen'
-import { checkAccess, enterEmail } from '../lib/gatePass'
+import { checkAccess, clearPass, enterEmail, passExpiry, verifyCode } from '../lib/gatePass'
 import Logo from './Logo'
 
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
@@ -36,10 +36,13 @@ const displayName = (raw) =>
  * it. `Landing` reads `gateOpen` and holds its canvas dark until that moment
  * (see the reveal effect there).
  *
- * Email allowlist (lib/gatePass.js). Until this device holds a live pass,
- * every screen after full screen is replaced by one asking for an email;
- * an email on the owner's list (otp_gate.allowed_emails) lets it in for 7
- * days. A device with a pass never sees it. The check runs while the
+ * Access (lib/gatePass.js). Until this device holds a live pass, every
+ * screen after full screen is replaced by one asking for an email. An email
+ * on the owner's list (otp_gate.allowed_emails) goes straight in for 7 days.
+ * Any other email becomes a request: the owner accepts or declines, and on
+ * accepting gets a 6-digit code to give the visitor, which opens the site
+ * for 2 hours. When a pass runs out mid-visit, this sheet comes back down.
+ * A device with a pass never sees any of it. The check runs while the
  * full-screen page is up, so a device that's already in doesn't wait.
  */
 const EntryGate = () => {
@@ -55,13 +58,17 @@ const EntryGate = () => {
   const [draft, setDraft] = useState(name)
   const [nudge, setNudge] = useState(false)
 
-  // --- Email allowlist state. --------------------------------------------
+  // --- Access state. -----------------------------------------------------
   const emailRef = useRef(null)
+  const codeRef = useRef(null)
   const resumingRef = useRef(false)
   const [access, setAccess] = useState('checking') // 'checking' | 'granted' | 'locked'
+  const [step, setStep] = useState('email') // 'email' | 'code'
   const [email, setEmail] = useState('')
+  const [code, setCode] = useState('')
   const [emailBusy, setEmailBusy] = useState(false)
   const [emailError, setEmailError] = useState('')
+  const [note, setNote] = useState('')
   // "Continue as …" pressed on a locked device: once unlocked, carry on
   // straight into the app instead of returning to the question.
   const [resuming, setResuming] = useState(false)
@@ -113,6 +120,28 @@ const EntryGate = () => {
     }
   }, [grant])
 
+  // Lock again the moment the pass runs out — a 2-hour pass ends mid-visit.
+  useEffect(() => {
+    if (access !== 'granted') return undefined
+    const at = passExpiry()
+    if (at === null) return undefined
+    const t = setTimeout(
+      () => {
+        clearPass()
+        leavingRef.current = false
+        resumingRef.current = false
+        setResuming(false)
+        setStep('email')
+        setCode('')
+        setEmailError('')
+        setNote('Your access time has ended. Enter your email to ask again.')
+        setAccess('locked')
+      },
+      Math.min(Math.max(at - Date.now(), 0), 2_147_483_647),
+    )
+    return () => clearTimeout(t)
+  }, [access])
+
   // --- Stage 1 → 2. -------------------------------------------------------
   // The whole sheet is the target, not just the pill: this stands in a sales
   // lounge, and the first thing anyone does is touch the screen. The button
@@ -150,21 +179,30 @@ const EntryGate = () => {
 
   const asking = stage === 'fullscreen' && resumed
 
-  // Which panel is up. While locked, the email screen stands in for
+  // Which panel is up. While locked, the email / code screens stand in for
   // everything after full screen; 'resuming' is the empty beat while a
   // resumed visit hands over after unlocking.
   const showEmailGate = locked && (stage !== 'fullscreen' || resuming)
   const view = showEmailGate
     ? access === 'checking'
       ? 'checking'
-      : 'email'
+      : step
     : resuming
       ? 'resuming'
       : asking
         ? 'asking'
         : stage
 
-  // --- Email allowlist: on the list → in. ---------------------------------
+  // --- Email: on the list → in; otherwise the owner is asked. -----------
+  const submitEmail = async (value) => {
+    setEmailBusy(true)
+    setEmailError('')
+    setNote('')
+    const res = await enterEmail(value)
+    setEmailBusy(false)
+    return res
+  }
+
   const onSubmitEmail = async (e) => {
     e.preventDefault()
     if (emailBusy) return
@@ -174,13 +212,55 @@ const EntryGate = () => {
       emailRef.current?.focus()
       return
     }
+    const res = await submitEmail(value)
+    if (res.ok) return grant()
+    if (res.requested) {
+      setCode('')
+      setStep('code')
+      return
+    }
+    setEmailError(res.message)
+    emailRef.current?.focus()
+  }
+
+  // "Ask again" on the code screen: the owner may have added the email to
+  // the list meanwhile (→ straight in); otherwise the request stands.
+  const onAskAgain = async () => {
+    if (emailBusy) return
+    const res = await submitEmail(email.trim())
+    if (res.ok) return grant()
+    if (res.requested) {
+      setNote('The owner has your request. Once they accept, they will give you a code.')
+      codeRef.current?.focus()
+      return
+    }
+    setEmailError(res.message)
+  }
+
+  const onChangeEmail = () => {
+    setEmailError('')
+    setNote('')
+    setCode('')
+    setStep('email')
+  }
+
+  const onSubmitCode = async (e) => {
+    e.preventDefault()
+    if (emailBusy) return
+    if (!/^\d{6}$/.test(code)) {
+      setEmailError('Enter the 6-digit code.')
+      codeRef.current?.focus()
+      return
+    }
     setEmailBusy(true)
     setEmailError('')
-    const res = await enterEmail(value)
+    setNote('')
+    const res = await verifyCode(email.trim(), code)
     setEmailBusy(false)
     if (!res.ok) {
       setEmailError(res.message)
-      emailRef.current?.focus()
+      setCode('')
+      codeRef.current?.focus()
       return
     }
     grant()
@@ -210,7 +290,7 @@ const EntryGate = () => {
   // Focus the field once its entrance has cleared, so the caret doesn't ride
   // in on a moving element (and, on a tablet, the keyboard comes up with it).
   useEffect(() => {
-    const field = view === 'name' ? inputRef : view === 'email' ? emailRef : null
+    const field = view === 'name' ? inputRef : view === 'email' ? emailRef : view === 'code' ? codeRef : null
     if (!field) return undefined
     const t = setTimeout(() => field.current?.focus(), 420)
     return () => clearTimeout(t)
@@ -405,7 +485,7 @@ const EntryGate = () => {
                   emailError ? 'text-brass-ink' : 'text-ink-3',
                 ].join(' ')}
               >
-                {emailError || 'Use the email you were given access with.'}
+                {emailError || note || 'If your email isn’t on our list yet, we’ll ask the owner for you.'}
               </p>
             </div>
 
@@ -415,6 +495,83 @@ const EntryGate = () => {
                 <path d="M4 12h15M13 6l6 6-6 6" />
               </svg>
             </button>
+          </form>
+        )}
+
+        {view === 'code' && (
+          <form onSubmit={onSubmitCode} noValidate className="flex w-full flex-col items-center gap-5 md:gap-6">
+            <div className="flex w-full flex-col items-center gap-3">
+              <span className="t-label text-center text-ink-3">Request sent</span>
+              <label htmlFor="visitor-code" className="sr-only">
+                Access code
+              </label>
+              <input
+                ref={codeRef}
+                id="visitor-code"
+                name="code"
+                type="text"
+                value={code}
+                onChange={(e) => {
+                  setCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                  if (emailError) setEmailError('')
+                }}
+                placeholder="000000"
+                maxLength={6}
+                autoComplete="one-time-code"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                enterKeyHint="go"
+                disabled={emailBusy}
+                aria-describedby="visitor-code-hint"
+                aria-invalid={emailError ? true : undefined}
+                className={[
+                  'w-full max-w-[280px] border-b bg-transparent pb-2 pl-[0.3em] text-center outline-none',
+                  'font-fine text-[clamp(30px,5vw,44px)] leading-[1.1] tracking-[0.3em] text-ink',
+                  'placeholder:text-ink-3/30',
+                  'transition-colors duration-300 disabled:opacity-60',
+                  emailError ? 'border-brass-ink' : 'border-ink/22 focus:border-brass',
+                ].join(' ')}
+              />
+              <p
+                id="visitor-code-hint"
+                role={emailError || note ? 'alert' : undefined}
+                className={[
+                  'max-w-[36ch] text-center text-[11px] font-light leading-relaxed md:text-[12px]',
+                  emailError ? 'text-brass-ink' : 'text-ink-3',
+                ].join(' ')}
+              >
+                {emailError ||
+                  note ||
+                  `We’ve asked the owner about ${email.trim()}. Once they accept, they’ll give you a 6-digit code to enter here.`}
+              </p>
+            </div>
+
+            <button type="submit" disabled={emailBusy} className={`${pill} disabled:opacity-60`}>
+              {emailBusy ? 'Checking…' : 'Unlock'}
+              <svg viewBox="0 0 24 24" aria-hidden="true" className="h-3.5 w-3.5 fill-none stroke-current stroke-[1.6]">
+                <path d="M4 12h15M13 6l6 6-6 6" />
+              </svg>
+            </button>
+
+            <div className="flex items-center gap-4 text-[10px] uppercase tracking-[0.16em] text-ink-3/70 md:text-[11px]">
+              <button
+                type="button"
+                onClick={onAskAgain}
+                disabled={emailBusy}
+                className="transition-colors duration-200 hover:text-ink disabled:opacity-60 touch:py-2"
+              >
+                Ask again
+              </button>
+              <span aria-hidden="true">&middot;</span>
+              <button
+                type="button"
+                onClick={onChangeEmail}
+                disabled={emailBusy}
+                className="transition-colors duration-200 hover:text-ink disabled:opacity-60 touch:py-2"
+              >
+                Change email
+              </button>
+            </div>
           </form>
         )}
 

@@ -10,12 +10,18 @@ project_id = "Zenith-Brainwing"
 [functions.enter-email]
 verify_jwt = false
 
-# Not used by the site since the email allowlist (enter-email) replaced the
-# emailed code. Kept for a later switch to codes sent to the visitor.
-[functions.request-code]
+# The owner's Accept / Decline (email link and /admin). Checks the admin's
+# session itself for /admin calls.
+[functions.decide-request]
 verify_jwt = false
 
+# The visitor enters the code from an accepted request.
 [functions.verify-code]
+verify_jwt = false
+
+# Not used by the site (the first version, which emailed the owner a code
+# for every request). Kept for reference.
+[functions.request-code]
 verify_jwt = false
 
 [functions.check-pass]

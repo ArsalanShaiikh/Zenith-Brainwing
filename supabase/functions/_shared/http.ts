@@ -101,8 +101,8 @@ export async function rateLimited(
   return data === 'ok' ? null : String(data)
 }
 
-/** Send the code to the owner (never to the visitor) through Resend. */
-export async function sendCodeToOwner(visitorEmail: string, html: string, text: string) {
+/** Email the owner (OWNER_EMAIL, never the visitor) about a visitor, through Resend. */
+export async function emailOwner(visitorEmail: string, html: string, text: string) {
   const to = env('OWNER_EMAIL')
     .split(',')
     .map((s) => s.trim())
@@ -127,4 +127,18 @@ export async function sendCodeToOwner(visitorEmail: string, html: string, text: 
   if (!res.ok) {
     throw new Error(`Resend ${res.status}: ${await res.text()}`)
   }
+}
+
+/**
+ * The signed-in /admin user behind this request, from its Authorization
+ * header, or null. Anonymous Auth users don't count. (Functions here run
+ * with Verify JWT off, so this is the check.)
+ */
+export async function adminUser(req: Request, db: SupabaseClient): Promise<{ id: string } | null> {
+  const jwt = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim()
+  if (!jwt) return null
+  const { data, error } = await db.auth.getUser(jwt)
+  const user = data?.user
+  if (error || !user || user.is_anonymous) return null
+  return { id: user.id }
 }

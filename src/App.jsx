@@ -20,6 +20,7 @@ import Gallery from './views/Gallery'
 import InteriorViewer from './InteriorViewer'
 
 import Admin from './admin/Admin'
+import AccessDecision from './admin/AccessDecision'
 
 const AppRoutes = () => {
   const navigate = useNavigate()
@@ -33,6 +34,12 @@ const AppRoutes = () => {
       <Route
         path="/admin"
         element={<Admin />}
+      />
+
+      {/* The owner's Accept / Decline link from the access-request email */}
+      <Route
+        path="/admin/decide"
+        element={<AccessDecision />}
       />
 
       {/* ================================================= */}

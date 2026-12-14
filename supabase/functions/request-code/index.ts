@@ -11,7 +11,7 @@ import {
   generateCode,
   normalizeEmail,
 } from '../_shared/otp.ts'
-import { adminClient, env, json, rateLimited, sendCodeToOwner, serve } from '../_shared/http.ts'
+import { adminClient, env, json, rateLimited, emailOwner, serve } from '../_shared/http.ts'
 
 serve(async ({ req, body, cors }) => {
   const email = normalizeEmail(body.email)
@@ -62,7 +62,7 @@ serve(async ({ req, body, cors }) => {
     </div>`
 
   try {
-    await sendCodeToOwner(email, html, text)
+    await emailOwner(email, html, text)
   } catch (err) {
     console.error(err)
     return json(
